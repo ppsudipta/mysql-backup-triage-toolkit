@@ -1,0 +1,39 @@
+name: Backup integrity tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n scripts/backup-mysql.sh scripts/verify-backup.sh
+      - run: bash tests/test-backup.sh
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_fixture_only
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mysql-client
+      - name: Backup and restore isolated fixture
+        run: |
+          set -euo pipefail
+          printf '[client]\nuser=root\npassword=ci_fixture_only\nhost=127.0.0.1\n' > /tmp/fixture.cnf
+          chmod 600 /tmp/fixture.cnf
+          mysql --defaults-extra-file=/tmp/fixture.cnf -e 'CREATE DATABASE fixture; CREATE DATABASE restored; CREATE TABLE fixture.health (id INT PRIMARY KEY); INSERT INTO fixture.health VALUES (42);'
+          MYSQL_DEFAULTS_FILE=/tmp/fixture.cnf DB_NAME=fixture BACKUP_DIR=/tmp/backup bash scripts/backup-mysql.sh
+          setdir="$(find /tmp/backup -mindepth 1 -maxdepth 1 -type d)"
+          bash scripts/verify-backup.sh "$setdir"
+          gzip -dc "$setdir"/*.sql.gz | mysql --defaults-extra-file=/tmp/fixture.cnf restored
+          test "$(mysql --defaults-extra-file=/tmp/fixture.cnf -Nse 'SELECT id FROM restored.health')" = 42
